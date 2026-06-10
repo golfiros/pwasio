@@ -865,16 +865,16 @@ STDMETHODIMP_(LONG32) Init(struct asio *_data, void *) {
     goto cleanup;
   }
 
-  if (pwasio->thread.priority) {
+  if (pwasio->thread.priority || pwasio->host_priority) {
     struct rlimit rl;
     if (getrlimit(RLIMIT_RTPRIO, &rl) || rl.rlim_max < 1 ||
         !(rl.rlim_cur =
               SPA_MAX(pwasio->thread.priority, pwasio->host_priority)) ||
         setrlimit(RLIMIT_RTPRIO, &rl)) {
-      res = ASIO_ERROR_HW_MALFUNCTION;
-      snprintf(msg, sizeof msg, "unable to get realtime privileges: %s",
-               strerror(errno));
-      goto cleanup;
+      WINE_WARN("unable to get realtime privileges: %s\ndefaulting to non-rt "
+                "threads\n",
+                strerror(errno));
+      pwasio->thread.priority = pwasio->host_priority = 0;
     }
     if (pwasio->host_priority) {
       pwasio->host_tid = pthread_self();
@@ -918,6 +918,10 @@ cleanup:
   if (context->context) {
     pw_context_destroy(context->context);
     context->context = nullptr;
+    pw_loop_invoke(pw_thread_loop_get_loop(context->th_loop), nullptr, 0,
+                   nullptr, 0, false, nullptr);
+    pw_thread_loop_unlock(context->th_loop);
+    pw_thread_loop_stop(context->th_loop);
   }
   if (context->th_loop) {
     pw_thread_loop_destroy(context->th_loop);

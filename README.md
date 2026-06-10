@@ -98,6 +98,7 @@ priority defaults to half of driver priority.
 ### Change Log
 
 #### 0.1.0
+* 10/06/2026: Fix deadlock on Init failure (GG)
 * 18/04/2026: Add patchbay and automatic configuration (GG)
 * 15/03/2026: Switch back to `pw_filter` (GG)
 #### 0.0.2
