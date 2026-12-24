@@ -158,8 +158,9 @@ static const struct spa_thread_utils_methods thread_utils_methods = {
 struct channel {
   size_t *port, idx;
   enum pw_direction dir;
-  size_t offset[2];
-  struct pw_buffer *buffer[2];
+  size_t offset;
+  float *buffer[2];
+  struct spa_io_buffers *_Atomic io;
 };
 struct engine {
   size_t n_channels;
@@ -180,29 +181,25 @@ static void _add_buffer(void *_data, void *_port, struct pw_buffer *buf) {
   struct channel *channel = &engine->channels[*(size_t *)_port];
 
   struct spa_data *data = &buf->buffer->datas[0];
-  if (!channel->buffer[0]) {
-    channel->buffer[0] = buf;
-    data->mapoffset = channel->offset[0];
-  } else if (!channel->buffer[1]) {
-    channel->buffer[1] = buf;
-    data->mapoffset = channel->offset[1];
-  } else {
-    WINE_WARN("extra buffer\n");
-    return;
-  }
-  data->type = SPA_DATA_MemFd;
-  data->flags = SPA_DATA_FLAG_READWRITE | SPA_DATA_FLAG_MAPPABLE;
-  data->fd = engine->fd;
+  data->flags = SPA_DATA_FLAG_READWRITE;
   data->maxsize = engine->maxsize * sizeof(float);
+  if (channel->dir == PW_DIRECTION_INPUT) {
+    data->type = SPA_DATA_MemPtr;
+    data->data = channel->buffer[0];
+  } else {
+    // every buffer covers both halves, _process picks one with the chunk offset
+    data->type = SPA_DATA_MemFd;
+    data->flags |= SPA_DATA_FLAG_MAPPABLE;
+    data->fd = engine->fd;
+    data->mapoffset = channel->offset;
+    data->maxsize *= 2;
+  }
 }
-static void _remove_buffer(void *_data, void *_port, struct pw_buffer *buf) {
+static void _io_changed(void *_data, void *port, uint32_t id, void *area,
+                        uint32_t) {
   struct engine *engine = _data;
-  struct channel *channel = &engine->channels[*(size_t *)_port];
-
-  if (buf == channel->buffer[0])
-    channel->buffer[0] = nullptr;
-  if (buf == channel->buffer[1])
-    channel->buffer[1] = nullptr;
+  if (port && id == SPA_IO_Buffers)
+    engine->channels[*(size_t *)port].io = area;
 }
 static void _process(void *_data, struct spa_io_position *pos) {
   struct engine *engine = _data;
@@ -210,35 +207,45 @@ static void _process(void *_data, struct spa_io_position *pos) {
   engine->pos = pos->clock.position;
   engine->nsec = pos->clock.nsec;
 
+  struct pw_buffer *buf;
   for (size_t i = 0; i < engine->n_channels; i++) {
     struct channel channel = engine->channels[i];
-    if (SPA_LIKELY(channel.port))
-      pw_filter_dequeue_buffer(channel.port);
+    if (channel.dir != PW_DIRECTION_INPUT ||
+        !(buf = pw_filter_dequeue_buffer(channel.port)))
+      continue;
+    struct spa_data *d = &buf->buffer->datas[0];
+    float *dst = channel.buffer[engine->idx];
+    if (SPA_UNLIKELY(d->data != dst)) {
+      memcpy(dst, d->data, d->chunk->size);
+      // the next block PipeWire writes to this buffer goes here
+      d->data = dst;
+    }
+    pw_filter_queue_buffer(channel.port, buf);
   }
 
   engine->callbacks->swap_buffers(engine->idx, false);
 
-  struct pw_buffer *buf;
   for (size_t i = 0; i < engine->n_channels; i++) {
     struct channel channel = engine->channels[i];
-    if (SPA_LIKELY(buf = channel.buffer[engine->idx])) {
-      if (channel.dir != PW_DIRECTION_INPUT) {
-        struct spa_data *d = &buf->buffer->datas[0];
-        d->chunk->offset = 0;
-        d->chunk->size = pos->clock.duration * sizeof(float);
-        d->chunk->stride = sizeof(float);
-        d->chunk->flags = 0;
-      }
-      pw_filter_queue_buffer(channel.port, buf);
-    }
+    // anything queued before the port is read would play late
+    if (channel.dir != PW_DIRECTION_OUTPUT || !channel.io ||
+        channel.io->status == SPA_STATUS_HAVE_DATA ||
+        !(buf = pw_filter_dequeue_buffer(channel.port)))
+      continue;
+    struct spa_data *d = &buf->buffer->datas[0];
+    d->chunk->offset = engine->idx * engine->maxsize * sizeof(float);
+    d->chunk->size = pos->clock.duration * sizeof(float);
+    d->chunk->stride = sizeof(float);
+    d->chunk->flags = 0;
+    pw_filter_queue_buffer(channel.port, buf);
   }
 
   engine->idx = !engine->idx;
 }
 static const struct pw_filter_events filter_events = {
     PW_VERSION_FILTER_EVENTS,
+    .io_changed = _io_changed,
     .add_buffer = _add_buffer,
-    .remove_buffer = _remove_buffer,
     .process = _process,
 };
 
@@ -267,6 +274,7 @@ struct context {
   struct spa_hook registry_listener;
 
   struct pw_filter *filter;
+  struct spa_hook filter_listener;
 
   struct path *paths;
   struct node *nodes, *unknown;
@@ -968,6 +976,7 @@ STDMETHODIMP_(LONG32) Start(struct asio *_data) {
     return ASIO_ERROR_OK;
 
   pw_thread_loop_lock(context->th_loop);
+  pw_filter_set_active(context->filter, true);
   int res = pw_data_loop_start(context->loop);
   pw_thread_loop_unlock(context->th_loop);
 
@@ -994,6 +1003,7 @@ STDMETHODIMP_(LONG32) Stop(struct asio *_data) {
 
   engine->running = false;
   pw_thread_loop_lock(context->th_loop);
+  pw_filter_set_active(context->filter, false);
   int res = pw_data_loop_stop(context->loop);
   pw_thread_loop_unlock(context->th_loop);
 
@@ -1262,24 +1272,27 @@ CreateBuffers(struct asio *_data, struct asio_buffer_info *channels,
   pw_properties_set(props, PW_KEY_MEDIA_ROLE, "DSP");
   pw_properties_set(props, PW_KEY_NODE_ALWAYS_PROCESS, "true");
   pw_properties_setf(props, PW_KEY_NODE_FORCE_RATE, "%lu", pwasio->sample_rate);
+  // our wine thread, there can be other data loops
+  pw_properties_set(props, PW_KEY_NODE_LOOP_NAME,
+                    pw_data_loop_get_loop(context->loop)->name);
   pw_properties_setf(props, PW_KEY_NODE_FORCE_QUANTUM, "%d", buffer_size);
 
   pw_thread_loop_lock(context->th_loop);
-  if (!(context->filter = pw_filter_new_simple(
-            pw_data_loop_get_loop(context->loop), pwasio->name, props,
-            &filter_events, engine))) {
+  if (!(context->filter = pw_filter_new(context->core, pwasio->name, props))) {
     res = ASIO_ERROR_NO_MEMORY;
     snprintf(msg, sizeof msg, "failed to create PipeWire filter\n");
-    pw_properties_free(props);
     pw_thread_loop_unlock(context->th_loop);
     goto cleanup;
   }
+  pw_filter_add_listener(context->filter, &context->filter_listener,
+                         &filter_events, engine);
   size_t offset = 0;
   for (size_t c = 0; c < (size_t)n_channels; c++) {
     struct asio_buffer_info *info = &channels[c];
     struct channel *channel = &engine->channels[c];
     *channel = (typeof(*channel)){
         .idx = info->index,
+        .offset = offset * sizeof(float),
     };
 
     struct pw_properties *props;
@@ -1340,14 +1353,15 @@ CreateBuffers(struct asio *_data, struct asio_buffer_info *channels,
             SPA_DICT_ITEM(PW_KEY_FORMAT_DSP, "32 bit float mono audio")));
     *channel->port = c;
     for (size_t b = 0; b < 2; b++) {
-      channel->offset[b] = offset * sizeof(float);
       WINE_TRACE("%s %u buffer %lu @ %lu\n", info->input ? "input" : "output",
-                 info->index, b, channel->offset[b]);
-      info->buf[b] = engine->buffer + offset;
+                 info->index, b, offset * sizeof(float));
+      info->buf[b] = channel->buffer[b] = engine->buffer + offset;
       offset += engine->maxsize;
     }
   }
-  if (pw_filter_connect(context->filter, PW_FILTER_FLAG_NONE, nullptr, 0) < 0) {
+  if (pw_filter_connect(context->filter,
+                        PW_FILTER_FLAG_RT_PROCESS | PW_FILTER_FLAG_INACTIVE,
+                        nullptr, 0) < 0) {
     snprintf(msg, sizeof msg, "Failed to connect filter");
     res = ASIO_ERROR_NO_MEMORY;
     pw_thread_loop_unlock(context->th_loop);
